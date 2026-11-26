@@ -1,0 +1,47 @@
+name: render
+on:
+  repository_dispatch:
+    types: [render]
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Job JSON"
+        required: true
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-core >/dev/null
+          pip install -q -r requirements.txt
+          python -m playwright install --with-deps chromium >/dev/null
+          mkdir -p ~/.local/share/fonts
+          curl -fsSL --retry 3 -o ~/.local/share/fonts/Cairo.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf"
+          fc-cache -f >/dev/null
+      - name: Write job (via env, never shell-interpolated)
+        env:
+          JOB: ${{ github.event.client_payload.job && toJSON(github.event.client_payload.job) || inputs.job }}
+        run: printf '%s' "$JOB" > job.json
+      - name: Render
+        run: python render.py job.json
+      - name: Publish to release "media"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view media >/dev/null 2>&1 || gh release create media --title media --notes "Rendered media for use AI" || true  # parallel runs may race
+          # filenames carry the unique job id, so parallel runs never overwrite each other
+          gh release upload media final/* --clobber || { sleep 10; gh release upload media final/* --clobber; }
+      - name: Prune assets older than 30 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cutoff=$(date -d '30 days ago' +%s)
+          gh api repos/${{ github.repository }}/releases/tags/media --jq '.assets[] | "\(.id) \(.created_at)"' |
+          while read id ts; do [ $(date -d "$ts" +%s) -lt $cutoff ] && gh api -X DELETE repos/${{ github.repository }}/releases/assets/$id || true; done
