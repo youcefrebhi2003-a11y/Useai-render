@@ -77,7 +77,7 @@ def b64(path, mime):
 def fetch_bg(url):
     """Download the AI background (made by n8n via Cloudflare FLUX); any failure -> None -> brand gradient."""
     repo = os.environ.get("GITHUB_REPOSITORY", "")
-    if not url or not url.startswith(f"{BG_PREFIX}{repo}/releases/download/"):
+    if not url or not url.lower().startswith(f"{BG_PREFIX}{repo}/releases/download/".lower()):
         return None
     try:
         with urllib.request.urlopen(url, timeout=30) as r:
