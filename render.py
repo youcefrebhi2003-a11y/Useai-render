@@ -3,12 +3,13 @@
 Job JSON (validated below):
   {"id": "2026-11-25_s1", "kind": "album" | "reel",
    "slides": [{"title": "...", "body": "..."}],      # 1-8 for album, 3-8 for reel
-   "voice": "ar-SA-HamedNeural"}                      # reel only, optional
+   "voice": "ar-SA-HamedNeural",                      # reel only, optional
+   "bg_url": "https://github.com/<repo>/releases/download/media/bg_x.jpg"}  # optional AI background
 
 Output: final/<id>_<n>.png (album, 1080x1350) or final/<id>.mp4 (reel, 1080x1920, H.264/AAC 48k, 30fps, 15-90 s).
 Needs the Cairo font installed locally (the Actions workflow downloads it); Chromium does Arabic shaping + bidi.
 """
-import asyncio, html, json, re, subprocess, sys, pathlib
+import asyncio, base64, html, json, os, random, re, subprocess, sys, pathlib, urllib.request
 
 OUT = pathlib.Path("out")      # intermediates
 FINAL = pathlib.Path("final")  # only finished media; uploaded as-is
@@ -16,18 +17,34 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 MAX_TXT = 400
 MIN_REEL_S = 15  # Reels shorter than this underperform; slides are held longer to reach it
 
+POSES = pathlib.Path(__file__).parent / "assets" / "poses"
+BG_PREFIX = "https://github.com/"  # bg_url must be a release asset of this repo (checked below)
+# pose numbers (assets/poses/pose_NN.webp) by role; YouTube-logo poses are never used on Facebook
+HOOK = [1, 21, 5, 18, 36, 37, 10]
+EXPLAIN = [3, 15, 16, 28, 34, 4, 24, 39, 35, 2, 23, 40]
+PHONE = [6, 30]
+LAPTOP = [13, 32]
+END = [7, 22, 8, 27, 9, 11, 26, 20, 33]
+
 CSS = """
 *{margin:0;box-sizing:border-box}
-body{width:%(w)dpx;height:%(h)dpx;direction:rtl;font-family:'Cairo','Noto Sans Arabic',sans-serif;
- background:radial-gradient(circle at 20%% 10%%,#3b2bd9 0,#120d3a 55%%,#07051c 100%%);color:#fff;
- display:flex;flex-direction:column;justify-content:center;padding:%(top)dpx %(pad)dpx %(bot)dpx;gap:40px;overflow:hidden}
-.tag{position:absolute;top:%(tagtop)dpx;right:%(pad)dpx;font:800 44px Cairo,sans-serif;color:#fff;direction:ltr}
+body{width:%(w)dpx;height:%(h)dpx;direction:rtl;font-family:'Cairo','Noto Sans Arabic',sans-serif;color:#fff;overflow:hidden;position:relative;
+ background:%(bg)s}
+.glow{position:absolute;left:%(gx)dpx;bottom:%(gb)dpx;width:%(gs)dpx;height:%(gs)dpx;border-radius:50%%;
+ background:radial-gradient(circle,rgba(124,242,200,.35) 0,rgba(124,92,255,.25) 40%%,transparent 70%%)}
+.pose{position:absolute;left:%(px)dpx;bottom:%(pb)dpx;height:%(ph)dpx;filter:drop-shadow(0 18px 40px rgba(0,0,0,.55))}
+.card{position:absolute;top:%(ct)dpx;right:%(cr)dpx;width:%(cw)dpx;max-height:%(ch)dpx;overflow:hidden;padding:44px 48px 44px %(cpl)dpx;
+ border-radius:36px;background:rgba(12,9,40,.62);border:2px solid rgba(124,242,200,.35);backdrop-filter:blur(6px);
+ box-shadow:0 20px 60px rgba(0,0,0,.45);display:flex;flex-direction:column;gap:26px}
+.tag{position:absolute;top:%(tagtop)dpx;left:%(pad)dpx;font:800 40px Cairo,sans-serif;color:#fff;direction:ltr}
 .tag b{color:#7cf2c8}
-h1{font-weight:800;font-size:%(h1)dpx;line-height:1.4}
-h1::after{content:'';display:block;width:120px;height:8px;border-radius:4px;background:#7cf2c8;margin-top:28px}
-p{font-weight:600;font-size:%(p)dpx;line-height:1.7;color:#e6e3ff}
-.n{position:absolute;bottom:%(pad)dpx;left:%(pad)dpx;font:800 36px Cairo,sans-serif;color:#7cf2c8;direction:ltr}
+h1{font-weight:800;font-size:%(h1)dpx;line-height:1.35}
+h1::after{content:'';display:block;width:110px;height:8px;border-radius:4px;background:linear-gradient(90deg,#7cf2c8,#7c5cff);margin-top:22px}
+p{font-weight:600;font-size:%(p)dpx;line-height:1.65;color:#ece9ff}
+.n{position:absolute;top:%(tagtop)dpx;right:%(pad)dpx;font:800 34px Cairo,sans-serif;color:#7cf2c8;direction:ltr;
+ background:rgba(12,9,40,.6);padding:4px 18px;border-radius:20px}
 """
+GRADIENT = "radial-gradient(circle at 20% 10%,#3b2bd9 0,#120d3a 55%,#07051c 100%)"
 
 
 def validate(job):
@@ -48,34 +65,95 @@ def validate(job):
                 raise ValueError(f"slide.{k} must be a string <= {MAX_TXT} chars")
         if not s.get("title", "").strip():
             raise ValueError("slide.title required")
+    if job.get("bg_url") is not None and not isinstance(job["bg_url"], str):
+        raise ValueError("bg_url must be a string")
     return job
 
 
-def slide_html(s, i, n, w, h):
+def b64(path, mime):
+    return f"data:{mime};base64," + base64.b64encode(pathlib.Path(path).read_bytes()).decode()
+
+
+def fetch_bg(url):
+    """Download the AI background (made by n8n via Cloudflare FLUX); any failure -> None -> brand gradient."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not url or not url.startswith(f"{BG_PREFIX}{repo}/releases/download/"):
+        return None
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            data = r.read(8_000_000)
+        p = OUT / "bg.jpg"
+        p.write_bytes(data)
+        return p
+    except Exception as e:
+        print(f"background download failed, using gradient: {e}", file=sys.stderr)
+        return None
+
+
+def pick_poses(job):
+    """One pose per slide: hook first, celebration last, phone/laptop when the slide talks about them; no repeats."""
+    slides = job["slides"]
+    rnd = random.Random(job["id"])
+    used, out = set(), []
+    for i, s in enumerate(slides):
+        txt = s["title"] + " " + s.get("body", "")
+        prefer = []
+        if i == 0:
+            pool = HOOK
+        elif i == len(slides) - 1:
+            pool = END
+        else:
+            pool = EXPLAIN
+            if re.search(r"هاتف|جوال|تطبيق|موبايل", txt):
+                prefer = PHONE
+            elif re.search(r"حاسوب|كمبيوتر|لابتوب|متصفح|موقع", txt):
+                prefer = LAPTOP
+        free = [p for p in prefer if p not in used] or [p for p in pool if p not in used] or pool
+        k = free[0] if free[0] in prefer else rnd.choice(free)
+        used.add(k)
+        out.append(POSES / f"pose_{k:02d}.webp")
+    return out
+
+
+def slide_html(s, i, n, w, h, bg, pose):
     big = h > 1500
-    # reel: keep text out of the Reels UI (top bar, caption/buttons at the bottom)
-    css = CSS % {"w": w, "h": h, "pad": 90 if big else 80, "top": 300 if big else 170, "bot": 520 if big else 150,
-                 "tagtop": 200 if big else 70, "h1": 88 if big else 76, "p": 54 if big else 46}
+    hook = i == 1
+    back = (f"linear-gradient(180deg,rgba(7,5,28,.35) 0,rgba(18,13,58,.55) 50%,rgba(7,5,28,.85) 100%),url('{bg}') center/cover"
+            if bg else GRADIENT)
+    if big:  # reel: text stays out of the Reels UI (top bar, caption/buttons at the bottom)
+        geo = dict(ct=290, cr=60, cw=960, ch=600, cpl=48, ph=700 if hook else 640, px=20, pb=330, pad=60, tagtop=170,
+                   h1=84 if hook else 74, p=50)
+    else:
+        geo = dict(ct=140, cr=50, cw=660, ch=560 if hook else 620, cpl=56, ph=640 if hook else 580, px=-10, pb=0, pad=60, tagtop=56,
+                   h1=72 if hook else 62, p=42)
+    geo.update(gx=geo["px"] - 60, gb=geo["pb"] + 40, gs=geo["ph"] + 120)
+    css = CSS % dict(geo, w=w, h=h, bg=back)
     num = f'<div class="n">{i}/{n}</div>' if n > 1 else ""
+    body = f"<p>{html.escape(s.get('body', ''))}</p>" if s.get("body", "").strip() else ""
     return (f"<html><head><meta charset='utf-8'><style>{css}</style></head><body>"
-            f"<div class='tag'>Yus <b>Ai</b></div><h1>{html.escape(s['title'])}</h1>"
-            f"<p>{html.escape(s.get('body', ''))}</p>{num}</body></html>")
+            f"<div class='glow'></div><img class='pose' src='{pose}'>"
+            f"<div class='tag'>Yus <b>Ai</b></div>{num}"
+            f"<div class='card'><h1>{html.escape(s['title'])}</h1>{body}</div></body></html>")
 
 
-async def shoot(slides, w, h, prefix):
+async def shoot(job, w, h, prefix):
+    slides = job["slides"]
+    bgf = fetch_bg(job.get("bg_url"))
+    bg = b64(bgf, "image/jpeg") if bgf else None
+    poses = [b64(p, "image/webp") for p in pick_poses(job)]
     from playwright.async_api import async_playwright
     paths = []
     async with async_playwright() as pw:
         b = await pw.chromium.launch()
         pg = await b.new_page(viewport={"width": w, "height": h})
         for i, s in enumerate(slides, 1):
-            await pg.set_content(slide_html(s, i, len(slides), w, h), wait_until="networkidle")
+            await pg.set_content(slide_html(s, i, len(slides), w, h, bg, poses[i - 1]), wait_until="networkidle")
             await pg.evaluate("document.fonts.ready")
             # shrink text until it fits (long titles/bodies must never be cut off)
-            await pg.evaluate("""() => { const b = document.body, h = document.querySelector('h1'), p = document.querySelector('p');
-              for (let k = 0; k < 30 && b.scrollHeight > b.clientHeight; k++) {
+            await pg.evaluate("""() => { const c = document.querySelector('.card'), h = c.querySelector('h1'), p = c.querySelector('p');
+              for (let k = 0; k < 30 && c.scrollHeight > c.clientHeight + 1; k++) {
                 h.style.fontSize = parseFloat(getComputedStyle(h).fontSize) * 0.95 + 'px';
-                p.style.fontSize = parseFloat(getComputedStyle(p).fontSize) * 0.95 + 'px'; } }""")
+                if (p) p.style.fontSize = parseFloat(getComputedStyle(p).fontSize) * 0.95 + 'px'; } }""")
             p = OUT / f"{prefix}_{i}.png"
             await pg.screenshot(path=str(p))
             paths.append(p)
@@ -111,11 +189,11 @@ async def main(job_path):
     FINAL.mkdir(exist_ok=True)
     jid = job["id"]
     if job["kind"] == "album":
-        for p in await shoot(job["slides"], 1080, 1350, jid):
+        for p in await shoot(job, 1080, 1350, jid):
             print(p.replace(FINAL / p.name))
         return
     voice = job.get("voice") or "ar-SA-HamedNeural"
-    pngs = await shoot(job["slides"], 1080, 1920, jid)
+    pngs = await shoot(job, 1080, 1920, jid)
     parts = []
     for i, (s, png) in enumerate(zip(job["slides"], pngs), 1):
         mp3 = OUT / f"{jid}_{i}.mp3"
